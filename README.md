@@ -6,6 +6,8 @@ A separate Krita window that builds a rim light map from the painting, previews 
 
 ใช้กับ Krita 5.x (PyQt5) พัฒนาบน 5.3.4 ไม่ต้องลง library เพิ่ม
 
+บทความสอนใช้ (English): [How to Auto Rim Light for 2D Artists](TUTORIAL.md)
+
 ## ติดตั้ง
 
 ### วิธีที่ 1: จาก URL
