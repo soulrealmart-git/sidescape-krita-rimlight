@@ -1,20 +1,21 @@
-"""The separate preview window."""
+"""The Rim Light Map docker."""
 import json
 import math
 import os
 import time
 
-from krita import Extension, Krita
+from krita import DockWidget, Extension, Krita
 from PyQt5.QtCore import QPointF, QRect, Qt, QTimer
-from PyQt5.QtGui import QColor, QImage, QPainter, QPen
-from PyQt5.QtWidgets import (QButtonGroup, QCheckBox, QColorDialog, QComboBox, QDoubleSpinBox, QFormLayout,
-                             QGridLayout, QHBoxLayout, QLabel, QMessageBox, QPushButton, QSlider, QSpinBox, QToolButton,
+from PyQt5.QtGui import QColor, QIcon, QImage, QPainter, QPen, QPixmap
+from PyQt5.QtWidgets import (QApplication, QBoxLayout, QButtonGroup, QCheckBox, QColorDialog, QComboBox, QDockWidget,
+                             QDoubleSpinBox, QFormLayout, QGridLayout, QHBoxLayout, QScrollArea, QLabel, QMessageBox, QPushButton, QSlider, QSpinBox, QToolButton,
                              QVBoxLayout, QWidget)
 
 from . import core, lighting
 
 SUFFIX = "_RimLight"
 SETTINGS_GROUP = "sidescape_rimlight"
+DOCKER_ID = "sidescape_rimlight"
 # The preview light only: nothing here changes the saved map. x, y are from the image centre, in longest sides.
 LIGHT_DEFAULTS = {"style": 0, "color": "#73ccff", "intensity": 2.0, "radius": 1.0, "ambient": 0.25,
                   "x": 0.35, "y": -0.45, "rotate": False, "speed": 45.0}
@@ -34,6 +35,26 @@ def bgra_of(image):
     bits = image.constBits()
     bits.setsize(image.byteCount())
     return bytes(bits)
+
+
+def section_icon(kind, color):
+    """An eye for the preview settings, sliders for the rim light settings."""
+    pixmap = QPixmap(44, 44)
+    pixmap.fill(Qt.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.Antialiasing)
+    painter.setPen(QPen(color, 3))
+    if kind == "preview":
+        painter.drawEllipse(QRect(4, 11, 36, 22))
+        painter.setBrush(color)
+        painter.drawEllipse(QRect(16, 16, 12, 12))
+    else:
+        for y, x in ((10, 28), (22, 12), (34, 24)):
+            painter.drawLine(5, y, 39, y)
+            painter.setBrush(color)
+            painter.drawEllipse(QPointF(x, y), 4, 4)
+    painter.end()
+    return QIcon(pixmap)
 
 
 def read_pixels(document, active_layer):
@@ -57,7 +78,7 @@ class Preview(QWidget):
         self.image = None
         self.light = None  # (x, y) from the image centre in longest sides; None hides the marker
         self.dragged = dragged
-        self.setMinimumSize(360, 360)
+        self.setMinimumSize(120, 120)
 
     def show_image(self, image):
         self.image = image
@@ -122,13 +143,13 @@ class Slider(QWidget):
         self.box.setValue(value)
 
 
-class RimLightWindow(QWidget):
+class RimLightPanel(QWidget):
     def __init__(self, parent=None):
-        super().__init__(parent, Qt.Window)
-        self.setWindowTitle("Rim Light Map")
-        self.resize(900, 620)
+        super().__init__(parent)
         self.source = None
         self.source_key = None
+        self.image = None  # what was last read from Krita, to tell whether the painting changed
+        self.scene_stale = True
         self.dirty = True
         self.loading = True
         self.cost = 0.0
@@ -151,9 +172,9 @@ class RimLightWindow(QWidget):
 
     def _build_ui(self):
         self.preview = Preview(self.drag_light)
-        panel = QWidget()
-        panel.setFixedWidth(320)
-        form = QFormLayout()
+        rim_page, view_page = QWidget(), QWidget()
+        form = QFormLayout(rim_page)
+        view = QFormLayout(view_page)
 
         self.source_box = QComboBox()
         self.source_box.addItems(["Whole Image", "Active Layer"])
@@ -162,11 +183,12 @@ class RimLightWindow(QWidget):
         self.size_box = QComboBox()
         for label, size in (("512 px (fast)", 512), ("1024 px", 1024), ("Full size", 0)):
             self.size_box.addItem(label, size)
-        for box in (self.source_box, self.view_box, self.size_box):
-            box.currentIndexChanged.connect(self.changed)
+        for box in (self.source_box, self.size_box):
+            box.currentIndexChanged.connect(self.reread)
+        self.view_box.currentIndexChanged.connect(self.changed)
         form.addRow("Source", self.source_box)
-        form.addRow("View", self.view_box)
-        form.addRow("Preview Size", self.size_box)
+        view.addRow("View", self.view_box)
+        view.addRow("Preview Size", self.size_box)
 
         self.width_slider = Slider(1, 64, 1, self.changed)
         self.softness = Slider(0, 1, 2, self.changed)
@@ -215,26 +237,26 @@ class RimLightWindow(QWidget):
         frames.addStretch()
         form.addRow("Sheet Frames", frames)
 
-        heading = QLabel("<b>Preview Light</b> (drag it on the picture)")
-        form.addRow(heading)
+        heading = QLabel("<b>Preview Light</b><br>Drag it on the picture")
+        view.addRow(heading)
         self.style_box = QComboBox()
         self.style_box.addItems([name for name, _, _ in lighting.BLEND_STYLES])
         self.style_box.currentIndexChanged.connect(self.light_changed)
-        form.addRow("Blend Style", self.style_box)
+        view.addRow("Blend Style", self.style_box)
         self.color_button = QPushButton()
         self.color_button.clicked.connect(self.pick_color)
-        form.addRow("Light Color", self.color_button)
+        view.addRow("Light Color", self.color_button)
         self.intensity = Slider(0, 8, 2, self.light_changed)
         self.radius = Slider(0.1, 3, 2, self.light_changed)
         self.ambient = Slider(0, 1, 2, self.light_changed)
-        form.addRow("Intensity", self.intensity)
-        form.addRow("Radius", self.radius)
-        form.addRow("Global Light", self.ambient)
+        view.addRow("Intensity", self.intensity)
+        view.addRow("Radius", self.radius)
+        view.addRow("Global Light", self.ambient)
         self.rotate = QCheckBox("Rotate clockwise")
         self.rotate.toggled.connect(self.light_changed)
-        form.addRow("", self.rotate)
+        view.addRow("", self.rotate)
         self.speed = Slider(5, 360, 0, self.light_changed)
-        form.addRow("Degrees / sec", self.speed)
+        view.addRow("Degrees / sec", self.speed)
 
         reset = QPushButton("Reset Settings")
         reset.clicked.connect(self.reset)
@@ -244,15 +266,66 @@ class RimLightWindow(QWidget):
         self.status = QLabel()
         self.status.setWordWrap(True)
 
-        side = QVBoxLayout(panel)
-        side.addLayout(form)
-        side.addWidget(reset)
-        side.addStretch()
-        side.addWidget(self.status)
-        side.addWidget(self.save_button)
-        layout = QHBoxLayout(self)
-        layout.addWidget(self.preview, 1)
-        layout.addWidget(panel)
+        # The two groups of settings hide behind an icon each; pressing the open one closes it.
+        self.pages = []
+        icons = QVBoxLayout()
+        icons.setSpacing(4)
+        color = self.palette().color(self.foregroundRole())
+        for index, (kind, title, page) in enumerate((("preview", "Preview", view_page), ("rim", "Rim Light", rim_page))):
+            scroll = QScrollArea()
+            scroll.setWidgetResizable(True)
+            scroll.setFrameShape(QScrollArea.NoFrame)
+            scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+            scroll.setWidget(page)
+            scroll.setMinimumWidth(page.sizeHint().width() + 20)
+            button = QToolButton()
+            button.setCheckable(True)
+            button.setIcon(section_icon(kind, color))
+            button.setIconSize(button.iconSize() * 1.4)
+            button.setToolTip(title + " settings")
+            button.clicked.connect(lambda checked, i=index: self.open_page(i if checked else -1))
+            icons.addWidget(button)
+            self.pages.append((button, scroll))
+        icons.addStretch()
+
+        self.content = QBoxLayout(QBoxLayout.LeftToRight)
+        self.content.addWidget(self.preview, 1)
+        for _, scroll in self.pages:
+            self.content.addWidget(scroll)
+        middle = QHBoxLayout()
+        middle.addLayout(self.content, 1)
+        middle.addLayout(icons)
+
+        bottom = QHBoxLayout()
+        bottom.addWidget(self.status, 1)
+        bottom.addWidget(reset)
+        bottom.addWidget(self.save_button)
+        reset.setText("Reset")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(4, 4, 4, 4)
+        layout.addLayout(middle, 1)
+        layout.addLayout(bottom)
+        stored = Krita.instance().readSetting(SETTINGS_GROUP, "page", "-1")
+        self.open_page(int(stored) if stored in ("0", "1") else -1)
+
+    def open_page(self, index):
+        for i, (button, scroll) in enumerate(self.pages):
+            button.setChecked(i == index)
+            scroll.setVisible(i == index)
+        Krita.instance().writeSetting(SETTINGS_GROUP, "page", str(index))
+        self.arrange()
+
+    def arrange(self):
+        """Settings beside the picture, or under it when the docker is narrow."""
+        narrow = self.width() < 560
+        self.content.setDirection(QBoxLayout.TopToBottom if narrow else QBoxLayout.LeftToRight)
+        for _, scroll in self.pages:
+            scroll.setMaximumWidth(16777215 if narrow else scroll.minimumWidth() + 40)
+            self.content.setStretchFactor(scroll, 1 if narrow else 0)
+
+    def resizeEvent(self, event):
+        self.arrange()
+        super().resizeEvent(event)
 
     # Settings
 
@@ -353,7 +426,7 @@ class RimLightWindow(QWidget):
         now = time.monotonic()
         step = math.radians(self.light["speed"]) * min(0.25, now - self.turned_at)
         self.turned_at = now
-        if not self.light["rotate"] or self.scene is None or self.view_box.currentIndex() == 1 or self.isMinimized():
+        if not self.light["rotate"] or self.scene is None or self.view_box.currentIndex() == 1 or self.window().isMinimized():
             return
         # Screen y runs downwards, so adding to the angle turns clockwise.
         x, y = self.light["x"], self.light["y"]
@@ -366,7 +439,7 @@ class RimLightWindow(QWidget):
             self.preview.light = None
             self.preview.show_image(self.map_image)
             return
-        if self.scene is None:
+        if self.scene is None or self.scene.mask is None:
             return
         scene, light = self.scene, self.light
         side = max(scene.width, scene.height)
@@ -393,6 +466,10 @@ class RimLightWindow(QWidget):
         self.next_poll = 0.0
         Krita.instance().writeSetting(SETTINGS_GROUP, "settings", json.dumps(self.settings()))
 
+    def reread(self, *_):
+        self.source_key = None
+        self.changed()
+
     # Live preview: Krita has no "canvas changed" signal, so the pixels are compared a few times a second.
 
     def showEvent(self, event):
@@ -409,7 +486,10 @@ class RimLightWindow(QWidget):
         super().hideEvent(event)
 
     def tick(self):
-        if time.monotonic() < self.next_poll or self.isMinimized():
+        if time.monotonic() < self.next_poll or self.window().isMinimized():
+            return
+        # Reading the canvas in the middle of a stroke would make the brush stutter.
+        if QApplication.mouseButtons() != Qt.NoButton and not self.dirty:
             return
         started = time.monotonic()
         try:
@@ -427,42 +507,66 @@ class RimLightWindow(QWidget):
         self.scene = self.map_image = None
         self.preview.show_image(None)
         self.save_button.setEnabled(False)
-        self.source_key = None
+        self.source = self.source_key = self.image = None
 
     def refresh(self):
         document = Krita.instance().activeDocument()
         if document is None:
             return self.fail("Open an image to start.")
-        read = read_pixels(document, self.source_box.currentIndex() == 1)
-        if read is None:
-            return self.fail("Select a layer.")
-        bgra, width, height = read
         limit = self.size_box.currentData()
-        scale = min(1.0, limit / max(width, height)) if limit else 1.0
-        key = (width, height, limit, hash(bgra))
-        if key == self.source_key and not self.dirty:
+        # While a slider is held, the picture already in hand is enough.
+        dragging = self.dirty and self.source_key is not None and QApplication.mouseButtons() != Qt.NoButton
+        fresh = False
+        if not dragging:
+            fresh = self.read(document, limit)
+            if fresh is None:
+                return self.fail("Select a layer.")
+        if not fresh and not self.dirty:
             return
-        if key != self.source_key:
-            image = QImage(bgra, width, height, width * 4, QImage.Format_ARGB32)
-            if scale < 1.0:
-                image = image.scaled(max(1, round(width * scale)), max(1, round(height * scale)),
-                                     Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
-                self.source = core.Source(bgra_of(image), image.width(), image.height())
-            else:
-                self.source = core.Source(bgra, width, height)
-            self.source_key = key
         self.dirty = False
 
-        settings = self.settings()
-        settings["width"] = max(1.0, settings["width"] * scale)
-        values = core.build(self.source, settings)
         source = self.source
+        settings = self.settings()
+        settings["width"] = max(1.0, settings["width"] * source.width / document.width())
+        values = core.build(source, settings)
         self.map_image = grey_image(values, source.width, source.height)
-        art = QImage(source.bgra, source.width, source.height, source.width * 4, QImage.Format_ARGB32).copy()
-        self.scene = lighting.Scene(art, self.map_image)
+        if self.view_box.currentIndex() == 0:
+            if self.scene is None or self.scene_stale:
+                art = QImage(source.bgra, source.width, source.height, source.width * 4, QImage.Format_ARGB32)
+                self.scene = lighting.Scene(art.copy())
+                self.scene_stale = False
+            self.scene.set_mask(self.map_image)
         self.show_picture()
         self.save_button.setEnabled(any(self.channels[c].isChecked() for c in self.channels))
         self.update_status(document)
+
+    def read(self, document, limit):
+        """Takes in the painting if it changed: True, False if it did not, None without a layer."""
+        width, height = document.width(), document.height()
+        layer = self.source_box.currentIndex() == 1
+        if layer:
+            read = read_pixels(document, True)
+            if read is None:
+                return None
+            image = read[0]
+        else:
+            image = document.projection(0, 0, width, height)
+        key = (width, height, limit, layer)
+        if key == self.source_key and image == self.image:  # compared in C++, without copying
+            return False
+
+        scale = min(1.0, limit / max(width, height)) if limit else 1.0
+        if layer or scale < 1.0:
+            full = QImage(image, width, height, width * 4, QImage.Format_ARGB32) if layer else image
+            if scale < 1.0:
+                full = full.scaled(max(1, round(width * scale)), max(1, round(height * scale)),
+                                   Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+            small = full
+        else:
+            small = image
+        self.source = core.Source(bgra_of(small), small.width(), small.height(), self.source)
+        self.image, self.source_key, self.scene_stale = image, key, True
+        return True
 
     def update_status(self, document):
         lines = []
@@ -510,22 +614,27 @@ class RimLightWindow(QWidget):
         self.next_poll = time.monotonic() + 3.0  # leave the message up
 
 
-class RimLightExtension(Extension):
-    def __init__(self, parent):
-        super().__init__(parent)
-        self.window = None
+class RimLightDocker(DockWidget):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Rim Light Map")
+        self.setWidget(RimLightPanel(self))
 
+    def canvasChanged(self, canvas):
+        pass  # the panel follows the active document by itself
+
+
+class RimLightExtension(Extension):
     def setup(self):
         pass
 
     def createActions(self, window):
-        action = window.createAction("sidescape_rimlight_window", "Rim Light Map Window", "tools/scripts")
-        action.triggered.connect(self.open)
+        action = window.createAction("sidescape_rimlight_window", "Rim Light Map", "tools/scripts")
+        main = window.qwindow()
+        action.triggered.connect(lambda: self.open(main))
 
-    def open(self):
-        if self.window is None:
-            active = Krita.instance().activeWindow()
-            self.window = RimLightWindow(active.qwindow() if active else None)
-        self.window.showNormal()
-        self.window.raise_()
-        self.window.activateWindow()
+    def open(self, main):
+        docker = main.findChild(QDockWidget, DOCKER_ID)
+        if docker:
+            docker.show()
+            docker.raise_()

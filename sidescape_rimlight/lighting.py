@@ -52,16 +52,19 @@ def _add(target, source, amount):
 class Scene:
     """One sprite and its rim light map, ready to be lit many times a second."""
 
-    def __init__(self, art, mask):
+    def __init__(self, art):
         self.width, self.height = art.width(), art.height()
         self.alpha = art.convertToFormat(QImage.Format_ARGB32_Premultiplied)
         opaque = art.convertToFormat(QImage.Format_ARGB32)
         self.albedo = _linear(opaque.convertToFormat(QImage.Format_RGB32)
                               if not art.hasAlphaChannel() else self._without_alpha(opaque))
-        self.mask = mask.convertToFormat(_DEEP)  # already linear: Unity imports the map with sRGB off
+        self.mask = None
         base = QImage(self.width, self.height, QImage.Format_RGB32)
         base.fill(_BACKGROUND)
         self.background = _linear(base)
+
+    def set_mask(self, mask):
+        self.mask = mask.convertToFormat(_DEEP)  # already linear: Unity imports the map with sRGB off
 
     @staticmethod
     def _without_alpha(image):

@@ -45,13 +45,31 @@ def _int(data):
     return int.from_bytes(data, "little")
 
 
+def _content(bgra, stride, x, y, width, height):
+    """The smallest box inside the frame that holds every pixel with any alpha."""
+    left, right, top, bottom = width, 0, None, None
+    for row in range(height):
+        start = (y + row) * stride + x * 4
+        alpha = bgra[start + 3:start + width * 4:4]
+        trimmed = alpha.lstrip(b"\0")
+        if trimmed:
+            left = min(left, width - len(trimmed))
+            right = max(right, len(alpha.rstrip(b"\0")))
+            top = row if top is None else top
+            bottom = row
+    if top is None:
+        return x, y, 0, 0
+    return x + left, y + top, right - left, bottom - top + 1
+
+
 class _Cell:
     """One frame, with an empty one pixel border so art touching the frame still has an outline there."""
 
     def __init__(self, bgra, image_width, x, y, width, height):
+        stride = image_width * 4
+        x, y, width, height = _content(bgra, stride, x, y, width, height)
         self.x, self.y, self.width, self.height = x, y, width, height
         self.w, self.h = width + 2, height + 2
-        stride = image_width * 4
         empty = bytes(self.w * 4)
         rows = [empty]
         for row in range(y, y + height):
@@ -59,12 +77,22 @@ class _Cell:
             rows.append(bytes(4) + bgra[start:start + width * 4] + bytes(4))
         rows.append(empty)
         self.pixels = b"".join(rows)
-        solid = self.pixels[3::4].translate(_SOLID)
+        self.alpha = self.pixels[3::4]
+        solid = self.alpha.translate(_SOLID)
         first = solid.find(1)
         # The base of the object comes from its alpha, whichever channel is being outlined.
         self.top = first // self.w if first >= 0 else None
         self.bottom = solid.rfind(1) // self.w if first >= 0 else None
         self.cache = {}
+
+    def inherit(self, old):
+        """Keep what an earlier version of this frame worked out, as far as it still holds."""
+        if (self.x, self.y, self.w, self.h) != (old.x, old.y, old.w, old.h) or self.alpha != old.alpha:
+            return
+        if self.pixels == old.pixels:
+            self.cache = old.cache
+        else:  # painted inside the same shape: the alpha outline is unchanged
+            self.cache = {key: value for key, value in old.cache.items() if key[1] == "alpha"}
 
     def distance(self, channel, threshold, width):
         """Distance to the nearest empty pixel, in 1/unit pixels, one byte per pixel; 0 = nothing there."""
@@ -182,9 +210,11 @@ class _Cell:
 class Source:
     """The image being painted. Keeps what has been worked out, so moving a slider is quick."""
 
-    def __init__(self, bgra, width, height):
+    def __init__(self, bgra, width, height, previous=None):
         self.bgra, self.width, self.height = bytes(bgra), width, height
         self._cells = {}
+        same_size = previous is not None and (previous.width, previous.height) == (width, height)
+        self._previous = previous._cells if same_size else {}
 
     def cells(self, columns, rows):
         key = (columns, rows)
@@ -196,6 +226,8 @@ class Source:
                 for y0, y1 in zip(ys, ys[1:]) for x0, x1 in zip(xs, xs[1:])
                 if x1 > x0 and y1 > y0
             ]
+            for cell, old in zip(self._cells[key], self._previous.pop(key, ())):
+                cell.inherit(old)
         return self._cells[key]
 
 

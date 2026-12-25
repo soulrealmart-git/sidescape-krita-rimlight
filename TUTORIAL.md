@@ -4,7 +4,9 @@ A rim light is the thin bright edge that separates a character or a prop from it
 
 This guide uses **SideScape Rim Light Map**, a free Krita plugin that builds the rim from the shape you have already painted. You watch it update while you paint, then save it as a separate image.
 
-![The plugin window with the light preview](images/preview.png)
+![Painting a rock while the rim light preview follows in the docker](images/demo.gif)
+
+![The docker with its preview settings open](images/preview.png)
 
 ## What you get
 
@@ -32,11 +34,13 @@ The plugin finds the outline from transparency, so:
 - Or keep the background, select your subject's layer, and set **Source** to **Active Layer** (8-bit RGBA layers).
 - Save the file once (`Ctrl+S`). The map is saved in the same folder.
 
-## 3. Open the window
+## 3. Open the docker
 
-**Tools → Scripts → Rim Light Map Window**
+**Tools → Scripts → Rim Light Map**, or **Settings → Dockers → Rim Light Map**.
 
-Keep it beside your canvas, or on a second monitor. It follows what you paint.
+Drag it into your layout like the brush docker, or float it on a second monitor. It follows what you paint.
+
+Two icons hold the settings: the **eye** for the preview and its light, the **sliders** for the rim itself. Press the open icon again to hide the settings and give the picture the whole space.
 
 ## 4. Shape the rim
 

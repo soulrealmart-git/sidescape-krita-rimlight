@@ -1,8 +1,10 @@
 # SideScape Rim Light Map for Krita
 
-หน้าต่างแยกใน Krita ที่สร้าง rim light map จากภาพที่กำลังวาด พรีวิวแบบ realtime แล้วเซฟเป็น `<ชื่อไฟล์>_RimLight.png` ข้างไฟล์ต้นฉบับ
+Docker ใน Krita ที่สร้าง rim light map จากภาพที่กำลังวาด พรีวิวแบบ realtime แล้วเซฟเป็น `<ชื่อไฟล์>_RimLight.png` ข้างไฟล์ต้นฉบับ
 
-A separate Krita window that builds a rim light map from the painting, previews it live under a 2D light, and saves `<name>_RimLight.png` beside the file.
+A Krita docker that builds a rim light map from the painting, previews it live under a 2D light, and saves `<name>_RimLight.png` beside the file.
+
+![Painting a rock while the rim light preview follows in the docker](images/demo.gif)
 
 ใช้กับ Krita 5.x (PyQt5) พัฒนาบน 5.3.4 ไม่ต้องลง library เพิ่ม
 
@@ -31,7 +33,9 @@ A separate Krita window that builds a rim light map from the painting, previews 
 
 ## ใช้งาน
 
-Tools → Scripts → **Rim Light Map Window**
+Tools → Scripts → **Rim Light Map** หรือ Settings → Dockers → **Rim Light Map** แล้วลากไปต่อใน layout ได้เหมือนแผง Brush
+
+ไอคอนรูปตาคือการตั้งค่าพรีวิว ไอคอนแถบเลื่อนคือการตั้งค่า rim light กดซ้ำเพื่อซ่อน
 
 | ส่วน | ทำอะไร |
 | --- | --- |
