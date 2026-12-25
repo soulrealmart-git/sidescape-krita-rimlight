@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Service
+ServiceTypes=Krita/PythonPlugin
+X-KDE-Library=sidescape_rimlight
+X-Python-2-Compatible=false
+Name=SideScape Rim Light Map
+Comment=Live preview of a rim light map in its own window, saved beside the painting
