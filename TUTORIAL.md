@@ -64,7 +64,9 @@ The preview light does not change the saved map.
 
 Transparency only gives the outer outline. To rim a shape *inside* the picture, such as a leaf in front of a bush, the plugin can follow a colour channel instead: tick **R**, **G** or **B** and move **Colour Threshold**. It outlines the areas where that colour is strong. Edges that no channel separates have to be painted into the map by hand.
 
-For sprite sheets, set **Sheet Frames** to the number of columns and rows, so each frame is measured on its own.
+## Soft Light: use your own highlights
+
+Choose the side with **Rim Direction**, then raise **From Paint** to turn the bright planes you painted on that side into rim light. **Bright From** sets how bright a plane must be, **Reach** how far in it goes, and **Smooth** adds a soft wash from the edge.
 
 ## 7. Save
 

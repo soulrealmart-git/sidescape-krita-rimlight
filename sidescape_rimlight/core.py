@@ -7,8 +7,9 @@ Rows run top to bottom (Krita's order).
 """
 import math
 import re
-from itertools import accumulate
-from operator import add
+import sys
+from itertools import accumulate, compress
+from operator import add, sub
 
 DEFAULTS = {
     "width": 7.0,  # rim thickness in image pixels
@@ -24,10 +25,15 @@ DEFAULTS = {
     "threshold": 0.5,  # a colour channel counts as inside from this value
     "columns": 1,  # frames of a sprite sheet, each measured on its own
     "rows": 1,
+    "fill": 0.0,  # strength of the soft light layered over the rim; 0 leaves it out
+    "fill_reach": 36.0,  # how far in from the edge that light reaches, in image pixels
+    "paint": 0.44,  # strength of the painted highlights facing the light, turned into rim light
+    "paint_from": 0.92,  # how bright a pixel has to be, from the shape's darkest (0) to its brightest (1)
 }
 
 _OFFSET = {"red": 2, "green": 1, "blue": 0, "alpha": 3}  # byte order is BGRA
 _ANGLES = 240
+_LITTLE = sys.byteorder == "little"
 _NONZERO = re.compile(rb"[^\x00]")
 _SOLID = bytes(1 if v >= 128 else 0 for v in range(256))
 _SOFT = bytes(1 if 0 < v < 128 else 0 for v in range(256))
@@ -43,6 +49,19 @@ def _smooth(v):
 
 def _int(data):
     return int.from_bytes(data, "little")
+
+
+# Looked up with first * 256 + second.
+_SCREEN = bytes(255 - ((255 - a) * (255 - b) + 127) // 255 for a in range(256) for b in range(256))
+_TIMES = bytes((a * b + 127) // 255 for a in range(256) for b in range(256))
+
+
+def _blend(table, first, second):
+    pairs = bytearray(2 * len(first))
+    pairs[1 if _LITTLE else 0::2] = first
+    pairs[0 if _LITTLE else 1::2] = second
+    # Read two bytes at a time, each pair is already the index first * 256 + second.
+    return bytearray(map(table.__getitem__, memoryview(pairs).cast("H")))
 
 
 def _content(bgra, stride, x, y, width, height):
@@ -92,14 +111,23 @@ class _Cell:
         if self.pixels == old.pixels:
             self.cache = old.cache
         else:  # painted inside the same shape: the alpha outline is unchanged
-            self.cache = {key: value for key, value in old.cache.items() if key[1] == "alpha"}
+            self.cache = {key: value for key, value in old.cache.items() if isinstance(key, tuple) and key[0] != "layer" and key[1] == "alpha"}
+
+    def recall(self, kind, channel, key):
+        kept = self.cache.get((kind, channel))
+        return kept[1] if kept and kept[0] == key else None
+
+    def keep(self, kind, channel, key, value):
+        self.cache[(kind, channel)] = (key, value)
+        return value
 
     def distance(self, channel, threshold, width):
         """Distance to the nearest empty pixel, in 1/unit pixels, one byte per pixel; 0 = nothing there."""
         cut = None if channel == "alpha" else threshold
-        key = ("distance", channel, cut, width)
-        if key in self.cache:
-            return self.cache[key]
+        key = (cut, width)
+        kept = self.recall("distance", channel, key)
+        if kept:
+            return kept
         unit, diagonal = (5, 7) if (width + 1) * 5 <= 250 else (2, 3)
         size = self.w * self.h
         alpha = self.pixels[3::4]
@@ -126,16 +154,15 @@ class _Cell:
             total += full ^ grown
         if channel == "alpha":
             total += _int(alpha.translate(_SOFT)) * unit  # half transparent fringe counts as the edge
-        result = (total.to_bytes(size, "little"), unit)
-        self.cache[key] = result
-        return result
+        return self.keep("distance", channel, key, (total.to_bytes(size, "little"), unit))
 
     def facing(self, channel, threshold, width, indices):
         """Which way the edge faces at each pixel: 1.._ANGLES, or 0 where it has no direction."""
         cut = None if channel == "alpha" else threshold
         radius = max(2, int(round(width)))
-        key = ("facing", channel, cut, radius)
-        if key not in self.cache:
+        key = (cut, radius)
+        kept = self.recall("facing", channel, key)
+        if kept is None:
             if channel == "alpha":
                 values = self.pixels[3::4]
             else:
@@ -149,8 +176,8 @@ class _Cell:
                 line = accumulate(values[row * self.w:(row + 1) * self.w], initial=0)
                 previous = list(map(add, previous, line))
                 sums.append(previous)
-            self.cache[key] = (sums, {})
-        sums, known = self.cache[key]
+            kept = self.keep("facing", channel, key, (sums, {}))
+        sums, known = kept
         w, h = self.w, self.h
 
         def box(x, y):
@@ -170,12 +197,76 @@ class _Cell:
                     known[i] = 0
         return known
 
+    def soft_light(self, channel, s):
+        """A smooth wash from the chosen side: how open the shape is when looking towards the light.
+
+        With no direction it is a soft glow inwards from the whole outline.
+        """
+        cut = None if channel == "alpha" else s["threshold"]
+        radius = max(1, int(round(s["fill_reach"] / 2)))
+        angle = s["angle"] if s["directional"] else None
+        key = (cut, radius, angle)
+        kept = self.recall("soft", channel, key)
+        if kept is not None:
+            return kept
+        w, h = self.w, self.h
+        inside = self.alpha.translate(_SOLID)
+        if channel != "alpha":
+            table = bytes(1 if v >= cut * 255 else 0 for v in range(256))
+            inside = (_int(self.pixels[_OFFSET[channel]::4].translate(table)) & _int(inside)).to_bytes(w * h, "little")
+        sums = self.recall("sums", channel, cut)
+        if sums is None:
+            sums = [[0] * (w + 1)]
+            for row in range(h):
+                sums.append(list(map(add, sums[-1], accumulate(inside[row * w:(row + 1) * w], initial=0))))
+            self.keep("sums", channel, cut, sums)
+
+        if angle is None:
+            dx, dy, gain = 0, 0, 2.0
+        else:
+            dx = int(round(math.cos(math.radians(angle)) * radius))
+            dy = int(round(-math.sin(math.radians(angle)) * radius))  # rows run downwards
+            gain = 1.25
+        area = (2 * radius + 1) ** 2
+        levels = bytes(int(round(_smooth(_clamp01((1 - n / area) * gain)) * 255)) for n in range(area + 1))
+        pad = 2 * radius + 2
+        out = bytearray(w * h)
+        for y in range(h):
+            y0 = min(h, max(0, y + dy - radius))
+            y1 = min(h, max(0, y + dy + radius + 1))
+            band = list(map(sub, sums[y1], sums[y0]))
+            band = [band[0]] * pad + band + [band[-1]] * pad
+            left = pad + dx - radius
+            right = left + 2 * radius + 1
+            out[y * w:(y + 1) * w] = bytes(map(levels.__getitem__, map(sub, band[right:right + w], band[left:left + w])))
+        result = _blend(_TIMES, out, inside.translate(bytes((0, 255)) + bytes(254)))
+        return self.keep("soft", channel, key, result)
+
+    def brightness(self):
+        if "brightness" not in self.cache:
+            total = sum(_int(self.pixels[offset::4].translate(bytes(v * weight // 4 for v in range(256))))
+                        for offset, weight in ((0, 1), (1, 2), (2, 1)))
+            self.cache["brightness"] = total.to_bytes(self.w * self.h, "little")
+        return self.cache["brightness"]
+
+    def highlights(self, start):
+        """The painted brightness with its contrast raised: nothing below `start`, full at the brightest."""
+        light = self.brightness()
+        if "levels" not in self.cache:
+            sample = sorted(bytes(compress(light, self.alpha.translate(_SOLID)))[::7])
+            self.cache["levels"] = (sample[len(sample) // 50], sample[len(sample) * 49 // 50]) if sample else (0, 255)
+        dark, bright = self.cache["levels"]
+        low = dark + (bright - dark) * min(0.99, start)
+        span = max(1.0, bright - low)
+        return light.translate(bytes(int(round(255 * _smooth(_clamp01((v - low) / span)))) for v in range(256)))
+
     def rim(self, channel, s):
         width = s["width"]
         distance, unit = self.distance(channel, s["threshold"], width)
         soft = max(1.0, width * s["softness"])
         base = [0.0] + [_clamp01((width + 1 - max(1.0, u / unit)) / soft) for u in range(1, 256)]
         out = bytearray(self.w * self.h)
+        rises = bytearray(self.w * self.h)
         height = self.bottom - self.top + 1
         tables = {}
         for y in range(1, self.h - 1):
@@ -190,6 +281,7 @@ class _Cell:
             if table is None:
                 table = tables[rise] = bytes(int(round(v * rise * 255)) for v in base)
             start = y * self.w
+            rises[start:start + self.w] = bytes((int(round(rise * 255)),)) * self.w
             out[start:start + self.w] = distance[start:start + self.w].translate(table)
 
         if s["directional"]:
@@ -204,7 +296,28 @@ class _Cell:
             factors += [factor(math.cos(2 * math.pi * a / _ANGLES - light)) for a in range(_ANGLES)]
             for i in lit:
                 out[i] = int(out[i] * factors[facing[i]] + 0.5)
+
+        if s["fill"] > 0 or s["paint"] > 0:
+            out = _blend(_SCREEN, out, self.layer(channel, s, rises))
         return out
+
+    def layer(self, channel, s, rises):
+        key = tuple(s[name] for name in ("threshold", "fill", "fill_reach", "paint", "paint_from",
+                                         "directional", "angle", "base_dark", "base_full"))
+        kept = self.recall("layer", channel, key)
+        if kept is not None:
+            return kept
+        soft = _blend(_TIMES, self.soft_light(channel, s), rises)
+        result = bytearray(len(soft))
+        if s["fill"] > 0:
+            result = soft.translate(bytes(int(round(v * min(1.0, s["fill"]))) for v in range(256)))
+        if s["paint"] > 0:
+            # A flatter version of the soft light says which side a highlight is on.
+            side = soft.translate(bytes(min(255, v * 2) for v in range(256)))
+            painted = _blend(_TIMES, side, self.highlights(s["paint_from"]))
+            painted = painted.translate(bytes(int(round(v * min(1.0, s["paint"]))) for v in range(256)))
+            result = _blend(_SCREEN, result, painted) if s["fill"] > 0 else painted
+        return self.keep("layer", channel, key, result)
 
 
 class Source:

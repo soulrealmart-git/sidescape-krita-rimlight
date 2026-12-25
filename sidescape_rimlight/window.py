@@ -5,10 +5,10 @@ import os
 import time
 
 from krita import DockWidget, Extension, Krita
-from PyQt5.QtCore import QPointF, QRect, Qt, QTimer
+from PyQt5.QtCore import QEvent, QPointF, QRect, Qt, QTimer
 from PyQt5.QtGui import QColor, QIcon, QImage, QPainter, QPen, QPixmap
 from PyQt5.QtWidgets import (QApplication, QBoxLayout, QButtonGroup, QCheckBox, QColorDialog, QComboBox, QDockWidget,
-                             QDoubleSpinBox, QFormLayout, QGridLayout, QHBoxLayout, QScrollArea, QLabel, QMessageBox, QPushButton, QSlider, QSpinBox, QToolButton,
+                             QDoubleSpinBox, QFormLayout, QGridLayout, QHBoxLayout, QScrollArea, QLabel, QMessageBox, QPushButton, QSlider, QToolButton,
                              QVBoxLayout, QWidget)
 
 from . import core, lighting
@@ -154,6 +154,10 @@ class RimLightPanel(QWidget):
         self.loading = True
         self.cost = 0.0
         self.next_poll = 0.0
+        self.next_build = 0.0
+        self.pen_down = False
+        self.frame_pending = False
+        self.framed_at = 0.0
         self.scene = None
         self.map_image = None
         self.light = dict(LIGHT_DEFAULTS)
@@ -164,7 +168,7 @@ class RimLightPanel(QWidget):
         self.loading = False
 
         self.timer = QTimer(self)
-        self.timer.setInterval(150)
+        self.timer.setInterval(30)
         self.timer.timeout.connect(self.tick)
         self.spin = QTimer(self)
         self.spin.setInterval(33)
@@ -226,16 +230,15 @@ class RimLightPanel(QWidget):
         self.threshold = Slider(0.05, 0.95, 2, self.changed)
         form.addRow("Colour Threshold", self.threshold)
 
-        frames = QHBoxLayout()
-        self.columns, self.rows = QSpinBox(), QSpinBox()
-        for box in (self.columns, self.rows):
-            box.setRange(1, 64)
-            box.valueChanged.connect(self.changed)
-        frames.addWidget(self.columns)
-        frames.addWidget(QLabel("\u00d7"))
-        frames.addWidget(self.rows)
-        frames.addStretch()
-        form.addRow("Sheet Frames", frames)
+        form.addRow(QLabel("<b>Soft Light</b><br>Layered on the side of the Rim Direction"))
+        self.fill = Slider(0, 1, 2, self.changed)
+        self.fill_reach = Slider(4, 120, 0, self.changed)
+        self.paint = Slider(0, 1, 2, self.changed)
+        self.paint_from = Slider(0, 1, 2, self.changed)
+        form.addRow("Smooth", self.fill)
+        form.addRow("From Paint", self.paint)
+        form.addRow("Bright From", self.paint_from)
+        form.addRow("Reach (px)", self.fill_reach)
 
         heading = QLabel("<b>Preview Light</b><br>Drag it on the picture")
         view.addRow(heading)
@@ -335,7 +338,8 @@ class RimLightPanel(QWidget):
                   "base_dark": self.base_dark.value(), "base_full": self.base_full.value(),
                   "directional": angle != 0, "angle": self.angle.value(),
                   "threshold": self.threshold.value(),
-                  "columns": self.columns.value(), "rows": self.rows.value()}
+                  "fill": self.fill.value(), "fill_reach": self.fill_reach.value(),
+                  "paint": self.paint.value(), "paint_from": self.paint_from.value()}
         values.update({name: check.isChecked() for name, check in self.channels.items()})
         return values
 
@@ -346,8 +350,10 @@ class RimLightPanel(QWidget):
         self.base_full.set(values["base_full"])
         self.angle.set(values["angle"])
         self.threshold.set(values["threshold"])
-        self.columns.setValue(values["columns"])
-        self.rows.setValue(values["rows"])
+        self.fill.set(values["fill"])
+        self.fill_reach.set(values["fill_reach"])
+        self.paint.set(values["paint"])
+        self.paint_from.set(values["paint_from"])
         for name, check in self.channels.items():
             check.setChecked(values[name])
         button = self.directions.button(int(values["angle"]) + 1) if values["directional"] else self.directions.button(0)
@@ -407,7 +413,7 @@ class RimLightPanel(QWidget):
                           speed=self.speed.value(), rotate=self.rotate.isChecked())
         self.turned_at = time.monotonic()
         self.store_light()
-        self.show_picture()
+        self.request_picture()
 
     def pick_color(self):
         color = QColorDialog.getColor(QColor(self.light["color"]), self, "Light Color")
@@ -419,8 +425,7 @@ class RimLightPanel(QWidget):
     def drag_light(self, x, y):
         self.rotate.setChecked(False)
         self.light.update(x=x, y=y)
-        self.store_light()
-        self.show_picture()
+        self.request_picture()
 
     def turn_light(self):
         now = time.monotonic()
@@ -432,7 +437,7 @@ class RimLightPanel(QWidget):
         x, y = self.light["x"], self.light["y"]
         angle, distance = math.atan2(y, x) + step, math.hypot(x, y)
         self.light.update(x=distance * math.cos(angle), y=distance * math.sin(angle))
-        self.show_picture()
+        self.request_picture()
 
     def show_picture(self):
         if self.view_box.currentIndex() == 1:
@@ -463,12 +468,34 @@ class RimLightPanel(QWidget):
             return
         self.update_enabled()
         self.dirty = True
-        self.next_poll = 0.0
         Krita.instance().writeSetting(SETTINGS_GROUP, "settings", json.dumps(self.settings()))
 
     def reread(self, *_):
         self.source_key = None
         self.changed()
+
+    def stroking(self):
+        return self.pen_down or QApplication.mouseButtons() != Qt.NoButton
+
+    def eventFilter(self, source, event):
+        # A tablet pen does not always show up as a held mouse button.
+        if event.type() == QEvent.TabletPress:
+            self.pen_down = True
+        elif event.type() in (QEvent.TabletRelease, QEvent.MouseButtonRelease):
+            self.pen_down = False
+        return False
+
+    def request_picture(self):
+        """Many light moves arrive between two frames; only the last one is drawn."""
+        if not self.frame_pending:
+            self.frame_pending = True
+            wait = max(0.0, self.framed_at + 0.033 - time.monotonic())
+            QTimer.singleShot(int(wait * 1000), self.draw_frame)
+
+    def draw_frame(self):
+        self.frame_pending = False
+        self.framed_at = time.monotonic()
+        self.show_picture()
 
     # Live preview: Krita has no "canvas changed" signal, so the pixels are compared a few times a second.
 
@@ -477,19 +504,25 @@ class RimLightPanel(QWidget):
         self.timer.start()
         self.turned_at = time.monotonic()
         self.spin.start()
+        QApplication.instance().installEventFilter(self)
         super().showEvent(event)
 
     def hideEvent(self, event):
         self.timer.stop()
         self.spin.stop()
+        QApplication.instance().removeEventFilter(self)
+        self.pen_down = False
         self.store_light()
         super().hideEvent(event)
 
     def tick(self):
-        if time.monotonic() < self.next_poll or self.window().isMinimized():
+        if self.window().isMinimized():
+            return
+        # A changed setting is redrawn at once; the canvas itself is only looked at now and then.
+        if time.monotonic() < (self.next_build if self.dirty else self.next_poll):
             return
         # Reading the canvas in the middle of a stroke would make the brush stutter.
-        if QApplication.mouseButtons() != Qt.NoButton and not self.dirty:
+        if self.stroking() and not self.dirty:
             return
         started = time.monotonic()
         try:
@@ -500,7 +533,8 @@ class RimLightPanel(QWidget):
             self.fail("Preview failed: %s" % error)
         # A large image then takes at most about a third of Krita's time.
         self.cost = time.monotonic() - started
-        self.next_poll = time.monotonic() + max(0.15, self.cost * 2)
+        self.next_poll = time.monotonic() + max(0.15, self.cost * 3)
+        self.next_build = time.monotonic() + self.cost  # leaves Krita as long as was just used
 
     def fail(self, message):
         self.status.setText(message)
@@ -515,7 +549,7 @@ class RimLightPanel(QWidget):
             return self.fail("Open an image to start.")
         limit = self.size_box.currentData()
         # While a slider is held, the picture already in hand is enough.
-        dragging = self.dirty and self.source_key is not None and QApplication.mouseButtons() != Qt.NoButton
+        dragging = self.dirty and self.source_key is not None and self.stroking()
         fresh = False
         if not dragging:
             fresh = self.read(document, limit)
@@ -527,7 +561,9 @@ class RimLightPanel(QWidget):
 
         source = self.source
         settings = self.settings()
-        settings["width"] = max(1.0, settings["width"] * source.width / document.width())
+        scale = source.width / document.width()
+        settings["width"] = max(1.0, settings["width"] * scale)
+        settings["fill_reach"] *= scale
         values = core.build(source, settings)
         self.map_image = grey_image(values, source.width, source.height)
         if self.view_box.currentIndex() == 0:

@@ -44,7 +44,7 @@ Tools → Scripts → **Rim Light Map** หรือ Settings → Dockers → **
 | Dark Up To, Full From | ไม่ให้มีแสงที่โคนวัตถุ |
 | Rim Direction | เลือกให้มีขอบแสงเฉพาะด้าน |
 | Source Channel | A = ขอบของรูปทรง, R G B = ขอบของบริเวณที่สีนั้นเข้ม |
-| Sheet Frames | จำนวนช่องของ sprite sheet |
+| Soft Light | From Paint ดึงระนาบที่ลงสีสว่างฝั่ง Rim Direction มาเป็นแสง, Smooth เติมแสงนุ่ม |
 | Preview Light | ลากแสงบนภาพ หรือให้หมุนตามเข็ม (ใช้แค่พรีวิว) |
 | Save | เซฟ map ข้างไฟล์ต้นฉบับ ถ้ามีอยู่แล้วจะถามก่อนทับ |
 
